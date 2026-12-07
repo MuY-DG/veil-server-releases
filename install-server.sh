@@ -1,0 +1,928 @@
+#!/usr/bin/env bash
+# Veil 服务端一键部署与运维脚本 (Ubuntu / Debian / Rocky / Alma / CentOS)
+# 支持三种运行方式：
+#   1. 公网在线一行安装：bash -c "$(curl -sSL https://raw.githubusercontent.com/MuY-DG/veil-server-releases/main/install-server.sh)"
+#   2. 本地推送安装：    sudo bash install-server.sh --binary ./veil-server-linux-amd64
+#   3. 纯离线安装：      sudo bash install-server.sh --offline（使用离线整包内的 veil-server 与 caddy，全程零外网依赖）
+#
+# 功能：
+#   - 中文交互问答：域名模式（Caddy 自动 Let's Encrypt HTTPS）、免域名测试模式（自签名 + SHA-256 指纹固定）、自定义证书模式
+#   - 自动开启 Linux BBR + fq 拥塞控制加速
+#   - 自动安装配置 Caddy + 静态伪装站（防主动探测，非法访问返回 404）
+#   - 自动生成高强度 32 字节 PSK 与随机隐藏 WSS 路径
+#   - 自动注册 systemd 守护进程并配置防火墙仅开放 SSH / 80 / 443
+#   - 终端输出 veil:// 加密导入链接、二维码，并安装 veil-ctl 快捷管理命令
+
+set -euo pipefail
+
+VEIL_RELEASE_REPO="${VEIL_RELEASE_REPO:-MuY-DG/veil-server-releases}"
+VEIL_RELEASE_VERSION="${VEIL_RELEASE_VERSION:-latest}"
+
+VEIL_BIN="/usr/local/bin/veil-server"
+VEIL_CTL="/usr/local/bin/veil-ctl"
+VEIL_ETC="/etc/veil"
+VEIL_CFG="${VEIL_ETC}/server.json"
+VEIL_DECOY_DIR="/var/www/veil-decoy"
+VEIL_LISTEN="127.0.0.1:8443"
+CADDYFILE="/etc/caddy/Caddyfile"
+
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+if [[ -n "${SCRIPT_PATH}" && -f "${SCRIPT_PATH}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
+  REPO_ROOT="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || true)"
+else
+  SCRIPT_DIR="$(pwd)"
+  REPO_ROOT=""
+fi
+
+# 终端颜色
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+info()  { echo -e "${CYAN}[INFO]${NC} $*"; }
+ok()    { echo -e "${GREEN}[OK]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
+err()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+die()   { err "$*"; exit 1; }
+
+prompt_read() {
+  local var_name="$1"
+  local prompt_text="$2"
+  local val=""
+  if [[ -t 0 ]]; then
+    read -r -p "${prompt_text}" val
+  elif [[ -r /dev/tty ]]; then
+    read -r -p "${prompt_text}" val </dev/tty
+  fi
+  printf -v "${var_name}" '%s' "${val}"
+}
+
+require_root() {
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    die "请使用 root 权限运行此脚本（例如：sudo bash install-server.sh）"
+  fi
+}
+
+has_systemd() {
+  command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
+}
+
+detect_os() {
+  if [[ -f /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    source /etc/os-release
+    OS_ID="${ID:-unknown}"
+    OS_LIKE="${ID_LIKE:-}"
+  else
+    die "无法识别当前 Linux 发行版（缺少 /etc/os-release）"
+  fi
+
+  ARCH="$(uname -m)"
+  case "${ARCH}" in
+    x86_64|amd64)  GO_ARCH="amd64" ;;
+    aarch64|arm64) GO_ARCH="arm64" ;;
+    *) die "暂不支持的 CPU 架构: ${ARCH}" ;;
+  esac
+}
+
+detect_public_ip() {
+  local offline="${1:-false}"
+  local ip=""
+  if [[ "${offline}" != "true" ]] && command -v curl >/dev/null 2>&1; then
+    for url in "https://api.ipify.org" "https://ifconfig.me/ip" "https://ipv4.icanhazip.com"; do
+      ip="$(curl -4fsS --max-time 4 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ "${ip}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "${ip}"
+        return 0
+      fi
+    done
+  fi
+  hostname -I 2>/dev/null | awk '{print $1}' || echo "127.0.0.1"
+}
+
+enable_bbr() {
+  info "正在配置 Linux BBR + fq 网络加速..."
+  mkdir -p /etc/sysctl.d
+  cat > /etc/sysctl.d/99-veil-bbr.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_fastopen = 3
+EOF
+  if command -v sysctl >/dev/null 2>&1 && sysctl --system >/dev/null 2>&1; then
+    local cc
+    cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
+    ok "网络加速已生效 (tcp_congestion_control=${cc})"
+  else
+    warn "当前容器/内核环境限制了 sysctl 写入，跳过 BBR 应用"
+  fi
+}
+
+install_packages() {
+  local offline="${1:-false}"
+  if [[ "${offline}" == "true" ]]; then
+    info "纯离线模式：跳过 apt/dnf 联网依赖安装"
+    return 0
+  fi
+
+  info "正在安装基础依赖 (curl, ca-certificates, tar)..."
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq curl ca-certificates gnupg debian-keyring debian-archive-keyring apt-transport-https tar
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q curl ca-certificates tar
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q curl ca-certificates tar
+  else
+    warn "未检测到 apt/dnf/yum，请确保系统已安装 curl 与 Caddy"
+  fi
+}
+
+install_caddy_systemd_unit() {
+  if ! id -u caddy >/dev/null 2>&1; then
+    groupadd --system caddy 2>/dev/null || true
+    useradd --system --gid caddy --create-home --home-dir /var/lib/caddy --shell /usr/sbin/nologin --comment "Caddy web server" caddy 2>/dev/null || true
+  fi
+  mkdir -p /etc/caddy /var/lib/caddy
+  chown -R caddy:caddy /var/lib/caddy 2>/dev/null || true
+
+  if [[ ! -f /etc/systemd/system/caddy.service && ! -f /lib/systemd/system/caddy.service && ! -f /usr/lib/systemd/system/caddy.service ]]; then
+    cat > /etc/systemd/system/caddy.service <<'EOF'
+[Unit]
+Description=Caddy
+Documentation=https://caddyserver.com/docs/
+After=network.target network-online.target
+Requires=network-online.target
+
+[Service]
+Type=notify
+User=caddy
+Group=caddy
+ExecStart=/usr/bin/caddy run --environ --config /etc/caddy/Caddyfile
+ExecReload=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force
+TimeoutStopSec=5s
+LimitNOFILE=1048576
+PrivateTmp=true
+ProtectSystem=full
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    if has_systemd; then
+      systemctl daemon-reload
+    fi
+  fi
+}
+
+install_caddy() {
+  local offline="${1:-false}"
+  local caddy_src="${2:-}"
+
+  if command -v caddy >/dev/null 2>&1; then
+    ok "Caddy 已安装: $(caddy version)"
+    install_caddy_systemd_unit
+    return 0
+  fi
+
+  # 离线模式或显式传入离线 Caddy 二进制
+  if [[ -z "${caddy_src}" ]]; then
+    for candidate in "${SCRIPT_DIR}/caddy" "${SCRIPT_DIR}/caddy-linux-${GO_ARCH}" "${SCRIPT_DIR}/bin/caddy"; do
+      if [[ -f "${candidate}" ]]; then
+        caddy_src="${candidate}"
+        break
+      fi
+    done
+  fi
+
+  if [[ -n "${caddy_src}" && -f "${caddy_src}" ]]; then
+    info "正在从本地离线文件安装 Caddy: ${caddy_src}..."
+    install -m 0755 "${caddy_src}" /usr/bin/caddy
+    install_caddy_systemd_unit
+    ok "离线 Caddy 安装完成: $(/usr/bin/caddy version)"
+    return 0
+  fi
+
+  if [[ "${offline}" == "true" ]]; then
+    die "纯离线模式未找到 Caddy 二进制！请确保离线包目录包含 ./caddy，或通过 --caddy-binary /path/to/caddy 指定。"
+  fi
+
+  info "正在在线安装 Caddy Web 服务器（用于 443 伪装站与自动 HTTPS）..."
+  if command -v apt-get >/dev/null 2>&1; then
+    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
+    apt-get update -qq
+    apt-get install -y -qq caddy
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q 'dnf-command(copr)' || true
+    dnf copr enable -y @caddy/caddy || true
+    dnf install -y -q caddy
+  else
+    die "无法自动安装 Caddy，请先手动安装 Caddy 或使用离线整包重跑脚本"
+  fi
+  ok "Caddy 安装完成: $(caddy version)"
+}
+
+verify_sha256() {
+  local file="$1"
+  local checksums_url="$2"
+  local expected_name="$3"
+
+  if ! command -v sha256sum >/dev/null 2>&1 || [[ -z "${checksums_url}" ]]; then
+    return 0
+  fi
+
+  local sums_tmp
+  sums_tmp="$(mktemp)"
+  if curl -fsSL --max-time 15 "${checksums_url}" -o "${sums_tmp}" 2>/dev/null; then
+    local expected_hash actual_hash
+    expected_hash="$(awk -v f="${expected_name}" '$2 == f || $2 == ("*" f) || $2 == ("./" f) {print $1; exit}' "${sums_tmp}")"
+    rm -f "${sums_tmp}"
+    if [[ -n "${expected_hash}" ]]; then
+      actual_hash="$(sha256sum "${file}" | awk '{print $1}')"
+      if [[ "${actual_hash}" != "${expected_hash}" ]]; then
+        rm -f "${file}"
+        die "SHA-256 校验失败！预期=${expected_hash}，实际=${actual_hash}"
+      fi
+      ok "SHA-256 完整性校验通过 (${expected_name})"
+    fi
+  else
+    rm -f "${sums_tmp}"
+    warn "未获取到 SHA256SUMS.txt，跳过哈希校验"
+  fi
+}
+
+install_veil_binary() {
+  local binary_src="${1:-}"
+  local download_url="${2:-}"
+  local offline="${3:-false}"
+  local release_repo="${4:-${VEIL_RELEASE_REPO}}"
+  local release_ver="${5:-${VEIL_RELEASE_VERSION}}"
+  local token_hdr=()
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    token_hdr=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+  fi
+
+  # 1. 显式指定本地二进制
+  if [[ -n "${binary_src}" ]]; then
+    [[ -f "${binary_src}" ]] || die "指定的二进制文件不存在: ${binary_src}"
+    install -m 0755 "${binary_src}" "${VEIL_BIN}"
+    ok "已从本地文件安装 veil-server: ${VEIL_BIN}"
+    return 0
+  fi
+
+  # 2. 自动检测同目录离线/预上传二进制
+  for candidate in "${SCRIPT_DIR}/veil-server" "${SCRIPT_DIR}/veil-server-linux-${GO_ARCH}" "${SCRIPT_DIR}/bin/veil-server"; do
+    if [[ -f "${candidate}" ]]; then
+      install -m 0755 "${candidate}" "${VEIL_BIN}"
+      ok "已从本地目录自动发现并安装 veil-server: ${candidate}"
+      return 0
+    fi
+  done
+
+  # 3. 显式指定下载 URL
+  if [[ -n "${download_url}" ]]; then
+    [[ "${offline}" != "true" ]] || die "纯离线模式无法从 URL 下载二进制: ${download_url}"
+    info "正在从 ${download_url} 下载 veil-server..."
+    curl -fsSL "${token_hdr[@]}" "${download_url}" -o "${VEIL_BIN}.tmp"
+    install -m 0755 "${VEIL_BIN}.tmp" "${VEIL_BIN}"
+    rm -f "${VEIL_BIN}.tmp"
+    ok "已下载安装 veil-server: ${VEIL_BIN}"
+    return 0
+  fi
+
+  # 4. 源码目录本机编译（存在 go.mod 与 go 工具链时）
+  if [[ -n "${REPO_ROOT}" && -f "${REPO_ROOT}/go.mod" && -d "${REPO_ROOT}/cmd/veil-server" ]]; then
+    if command -v go >/dev/null 2>&1; then
+      info "检测到项目源码与 Go 环境，正在编译 veil-server..."
+      (cd "${REPO_ROOT}" && CGO_ENABLED=0 GOOS=linux GOARCH="${GO_ARCH}" go build -ldflags="-s -w" -o "${VEIL_BIN}.tmp" ./cmd/veil-server)
+      install -m 0755 "${VEIL_BIN}.tmp" "${VEIL_BIN}"
+      rm -f "${VEIL_BIN}.tmp"
+      ok "源码编译并安装完成: ${VEIL_BIN}"
+      return 0
+    fi
+  fi
+
+  # 5. 默认公网在线下载（GitHub Releases，按 CPU 架构自动匹配并做 SHA-256 校验）
+  if [[ "${offline}" != "true" && -n "${release_repo}" ]]; then
+    local asset_name="veil-server-linux-${GO_ARCH}"
+    local base_url
+    if [[ "${release_ver}" == "latest" ]]; then
+      base_url="https://github.com/${release_repo}/releases/latest/download"
+    else
+      base_url="https://github.com/${release_repo}/releases/download/${release_ver}"
+    fi
+    local asset_url="${base_url}/${asset_name}"
+    local sums_url="${base_url}/SHA256SUMS.txt"
+
+    info "正在从 GitHub Release (${release_repo}@${release_ver}) 下载 ${asset_name}..."
+    if curl -fsSL "${token_hdr[@]}" "${asset_url}" -o "${VEIL_BIN}.tmp"; then
+      verify_sha256 "${VEIL_BIN}.tmp" "${sums_url}" "${asset_name}"
+      install -m 0755 "${VEIL_BIN}.tmp" "${VEIL_BIN}"
+      rm -f "${VEIL_BIN}.tmp"
+      ok "已在线下载并安装 veil-server: ${VEIL_BIN}"
+      return 0
+    else
+      rm -f "${VEIL_BIN}.tmp"
+      warn "在线下载 ${asset_url} 失败"
+    fi
+  fi
+
+  if [[ -x "${VEIL_BIN}" ]]; then
+    ok "复用已存在的 ${VEIL_BIN}"
+    return 0
+  fi
+
+  die "未找到 veil-server 二进制文件。请通过 --binary /path/to/veil-server、--download-url <URL> 指定，或使用离线整包。"
+}
+
+deploy_decoy_site() {
+  info "正在部署静态伪装站点到 ${VEIL_DECOY_DIR}..."
+  mkdir -p "${VEIL_DECOY_DIR}"
+
+  if [[ -f "${SCRIPT_DIR}/decoy-site/index.html" ]]; then
+    cp -f "${SCRIPT_DIR}/decoy-site/index.html" "${VEIL_DECOY_DIR}/index.html"
+    [[ -f "${SCRIPT_DIR}/decoy-site/style.css" ]] && cp -f "${SCRIPT_DIR}/decoy-site/style.css" "${VEIL_DECOY_DIR}/style.css"
+  else
+    # 独立 curl | bash 在线运行时的内置静态伪装页
+    cat > "${VEIL_DECOY_DIR}/index.html" <<'EOF'
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Northstar Field Notes</title>
+  <style>body{font-family:system-ui,-apple-system,sans-serif;max-width:720px;margin:4rem auto;padding:0 1.25rem;color:#18181b;line-height:1.65;background:#fafafa}h1{font-size:1.75rem;margin-bottom:.5rem}.meta{color:#64748b;font-size:.9rem}hr{border:0;border-top:1px solid #e4e4e7;margin:1.75rem 0}</style>
+</head>
+<body>
+  <h1>Northstar Field Notes</h1>
+  <p class="meta">Static archive of Linux storage and networking observations.</p>
+  <hr>
+  <p>Static build online. No interactive API endpoints are hosted on this server.</p>
+</body>
+</html>
+EOF
+  fi
+  chmod -R a+rX "${VEIL_DECOY_DIR}"
+  ok "伪装网站部署完成"
+}
+
+render_caddyfile() {
+  local mode="$1"        # domain | nodomain | customcert
+  local host="$2"        # domain name or IP
+  local ws_path="$3"     # /ws/v1/...
+  local cert_file="${4:-}"
+  local key_file="${5:-}"
+
+  if [[ "${mode}" == "domain" && -z "${cert_file}" ]]; then
+    cat <<EOF
+${host} {
+    encode gzip zstd
+
+    @veil_ws {
+        path ${ws_path}
+        header Connection *Upgrade*
+        header Upgrade websocket
+    }
+    handle @veil_ws {
+        reverse_proxy ${VEIL_LISTEN} {
+            flush_interval -1
+        }
+    }
+
+    @veil path ${ws_path}
+    handle @veil {
+        reverse_proxy ${VEIL_LISTEN} {
+            flush_interval -1
+            transport http {
+                versions h2c 1.1
+            }
+        }
+    }
+
+    handle {
+        root * ${VEIL_DECOY_DIR}
+        file_server
+    }
+}
+EOF
+  elif [[ "${mode}" == "domain" && -n "${cert_file}" ]]; then
+    cat <<EOF
+${host} {
+    tls ${cert_file} ${key_file}
+    encode gzip zstd
+
+    @veil_ws {
+        path ${ws_path}
+        header Connection *Upgrade*
+        header Upgrade websocket
+    }
+    handle @veil_ws {
+        reverse_proxy ${VEIL_LISTEN} {
+            flush_interval -1
+        }
+    }
+
+    @veil path ${ws_path}
+    handle @veil {
+        reverse_proxy ${VEIL_LISTEN} {
+            flush_interval -1
+            transport http {
+                versions h2c 1.1
+            }
+        }
+    }
+
+    handle {
+        root * ${VEIL_DECOY_DIR}
+        file_server
+    }
+}
+EOF
+  else
+    cat <<EOF
+:443 {
+    tls ${cert_file} ${key_file}
+    encode gzip zstd
+
+    @veil_ws {
+        path ${ws_path}
+        header Connection *Upgrade*
+        header Upgrade websocket
+    }
+    handle @veil_ws {
+        reverse_proxy ${VEIL_LISTEN} {
+            flush_interval -1
+        }
+    }
+
+    @veil path ${ws_path}
+    handle @veil {
+        reverse_proxy ${VEIL_LISTEN} {
+            flush_interval -1
+            transport http {
+                versions h2c 1.1
+            }
+        }
+    }
+
+    handle {
+        root * ${VEIL_DECOY_DIR}
+        file_server
+    }
+}
+EOF
+  fi
+}
+
+configure_systemd() {
+  info "正在注册 systemd 系统服务 (veil-server.service)..."
+  if ! id -u veil >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin veil
+  fi
+  chown -R veil:veil "${VEIL_ETC}"
+  chmod 0700 "${VEIL_ETC}"
+  chmod 0600 "${VEIL_CFG}"
+
+  mkdir -p /etc/systemd/system
+  cat > /etc/systemd/system/veil-server.service <<EOF
+[Unit]
+Description=Veil Private Encrypted Tunnel Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=veil
+Group=veil
+ExecStart=${VEIL_BIN} serve -c ${VEIL_CFG}
+ExecReload=/bin/kill -HUP \$MAINPID
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=${VEIL_ETC}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  if has_systemd; then
+    systemctl daemon-reload
+    systemctl enable --now veil-server.service
+    ok "veil-server 服务已启动并设为开机自启"
+  else
+    warn "当前环境未运行 systemd（如容器环境），已写入 service 文件但跳过 systemctl 启动"
+  fi
+}
+
+configure_firewall() {
+  info "正在配置系统防火墙（仅放行 SSH、80/tcp、443/tcp）..."
+  local ssh_port="22"
+  if [[ -f /etc/ssh/sshd_config ]]; then
+    local detected
+    detected="$(grep -E '^[[:space:]]*Port[[:space:]]+[0-9]+' /etc/ssh/sshd_config | head -n1 | awk '{print $2}' || true)"
+    [[ -n "${detected}" ]] && ssh_port="${detected}"
+  fi
+
+  if command -v ufw >/dev/null 2>&1; then
+    ufw allow "${ssh_port}/tcp" >/dev/null 2>&1 || true
+    ufw allow 80/tcp >/dev/null 2>&1 || true
+    ufw allow 443/tcp >/dev/null 2>&1 || true
+    if ufw status | grep -qi "Status: active"; then
+      ok "UFW 规则已更新 (放行 ${ssh_port}/tcp, 80/tcp, 443/tcp)"
+    else
+      ufw --force enable >/dev/null 2>&1 || true
+      ok "UFW 防火墙已启用 (放行 ${ssh_port}/tcp, 80/tcp, 443/tcp)"
+    fi
+  elif command -v firewall-cmd >/dev/null 2>&1 && has_systemd && systemctl is-active --quiet firewalld; then
+    firewall-cmd --permanent --add-port="${ssh_port}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-service=http >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-service=https >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+    ok "firewalld 规则已更新 (放行 ${ssh_port}/tcp, 80/tcp, 443/tcp)"
+  else
+    warn "未检测到启用的 UFW 或 firewalld，请在云厂商安全组中确认仅放行 SSH(${ssh_port})、80、443 端口"
+  fi
+}
+
+install_ctl_helper() {
+  cat > "${VEIL_CTL}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+VEIL_BIN="/usr/local/bin/veil-server"
+VEIL_CFG="/etc/veil/server.json"
+CADDYFILE="/etc/caddy/Caddyfile"
+
+cmd="${1:-help}"
+case "${cmd}" in
+  status)
+    echo "=== veil-server 状态 ==="
+    systemctl --no-pager status veil-server.service || true
+    echo ""
+    echo "=== caddy 状态 ==="
+    systemctl --no-pager status caddy.service || true
+    ;;
+  link)
+    shift || true
+    echo "导入链接:"
+    "${VEIL_BIN}" link -c "${VEIL_CFG}" "$@"
+    echo ""
+    echo "手机扫码导入:"
+    "${VEIL_BIN}" qr -c "${VEIL_CFG}" "$@"
+    ;;
+  add-device)
+    shift || true
+    if [[ $# -lt 1 ]]; then
+      echo "用法: veil-ctl add-device <设备名> [--max-sessions N] [--handshake-rate R] [--password 密码] [--ttl 15m] [--transport h2|wss|quic|reality]"
+      exit 1
+    fi
+    if [[ "${1}" == --* ]]; then
+      "${VEIL_BIN}" add-device -c "${VEIL_CFG}" "$@"
+    else
+      dev_name="$1"
+      shift
+      "${VEIL_BIN}" add-device -c "${VEIL_CFG}" --name "${dev_name}" "$@"
+    fi
+    chown veil:veil "${VEIL_CFG}"
+    chmod 0600 "${VEIL_CFG}"
+    systemctl reload veil-server.service 2>/dev/null || systemctl restart veil-server.service
+    echo "已热重载 veil-server，新设备凭证已立即生效（其他设备零中断）。"
+    ;;
+  list-devices)
+    shift || true
+    "${VEIL_BIN}" list-devices -c "${VEIL_CFG}" "$@"
+    ;;
+  revoke-device)
+    shift || true
+    if [[ $# -lt 1 ]]; then
+      echo "用法: veil-ctl revoke-device <设备ID或名称>"
+      exit 1
+    fi
+    "${VEIL_BIN}" revoke-device -c "${VEIL_CFG}" "$@"
+    chown veil:veil "${VEIL_CFG}"
+    chmod 0600 "${VEIL_CFG}"
+    systemctl reload veil-server.service 2>/dev/null || systemctl restart veil-server.service
+    echo "已热重载 veil-server，该设备的存量与新建会话已立即终止，其他设备不受影响。"
+    ;;
+  rotate)
+    shift || true
+    echo "正在轮换默认 PSK 密钥..."
+    "${VEIL_BIN}" rotate-psk -c "${VEIL_CFG}" "$@"
+    chown veil:veil "${VEIL_CFG}"
+    chmod 0600 "${VEIL_CFG}"
+    systemctl reload veil-server.service 2>/dev/null || systemctl restart veil-server.service
+    echo "已完成密钥轮换并热重载 veil-server，请使用上方新链接/二维码更新客户端！"
+    ;;
+  logs)
+    journalctl -u veil-server.service -n 100 -f
+    ;;
+  upgrade)
+    src="${2:-}"
+    if [[ -z "${src}" || ! -f "${src}" ]]; then
+      echo "用法: veil-ctl upgrade /path/to/new-veil-server"
+      exit 1
+    fi
+    install -m 0755 "${src}" "${VEIL_BIN}"
+    systemctl restart veil-server.service
+    echo "已升级并重启: $("${VEIL_BIN}" version)"
+    ;;
+  uninstall)
+    read -r -p "确认彻底卸载 Veil 服务端并删除配置？(输入 yes 确认): " ans
+    if [[ "${ans}" != "yes" ]]; then
+      echo "已取消卸载。"
+      exit 0
+    fi
+    systemctl disable --now veil-server.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/veil-server.service
+    systemctl daemon-reload
+    rm -rf /etc/veil /var/www/veil-decoy /etc/caddy/veil-cert.pem /etc/caddy/veil-key.pem /etc/sysctl.d/99-veil-bbr.conf
+    rm -f "${VEIL_BIN}" /usr/local/bin/veil-ctl
+    echo "Veil 已卸载完成（Caddy 保留以免影响其他站点，如需卸载请执行 apt remove caddy）。"
+    ;;
+  *)
+    cat <<'USAGE'
+Veil 服务端运维工具 (veil-ctl)
+
+常用命令：
+  veil-ctl status                         查看 veil-server 与 Caddy 运行状态
+  veil-ctl link [--device ..] [--password ..]  重新显示 veil:// / veil-enc:// 导入链接和二维码
+  veil-ctl add-device <设备名> [选项]     新增独立多设备凭证并热重载（不中断其他设备）
+  veil-ctl list-devices                   查看所有设备凭证状态与限流策略
+  veil-ctl revoke-device <ID或名称>       立即吊销单个设备并踢下线其存量会话
+  veil-ctl rotate                         一键轮换默认 PSK 主密钥并热重载服务
+  veil-ctl logs                           查看 veil-server 实时运行日志
+  veil-ctl upgrade <binary_path>          替换二进制并平滑重启
+  veil-ctl uninstall                      一键卸载 Veil 服务端
+USAGE
+    ;;
+esac
+EOF
+  chmod 0755 "${VEIL_CTL}"
+}
+
+print_summary() {
+  local uri
+  uri="$("${VEIL_BIN}" link -c "${VEIL_CFG}")"
+
+  echo ""
+  echo -e "${GREEN}${BOLD}============================================================${NC}"
+  echo -e "${GREEN}${BOLD}  Veil 服务端部署成功！${NC}"
+  echo -e "${GREEN}${BOLD}============================================================${NC}"
+  echo ""
+  echo -e "${BOLD}1. 客户端导入链接（电脑端直接复制导入）：${NC}"
+  echo -e "${CYAN}${uri}${NC}"
+  echo ""
+  echo -e "${BOLD}2. 终端二维码（手机端一扫即导入）：${NC}"
+  "${VEIL_BIN}" qr -c "${VEIL_CFG}"
+  echo ""
+  echo -e "${BOLD}3. 常用运维命令：${NC}"
+  echo "   查看状态：     veil-ctl status"
+  echo "   重新看码：     veil-ctl link"
+  echo "   新增设备凭证： veil-ctl add-device iPhone"
+  echo "   查看设备列表： veil-ctl list-devices"
+  echo "   吊销单个设备： veil-ctl revoke-device iPhone"
+  echo "   一键换密钥：   veil-ctl rotate"
+  echo "   查看日志：     veil-ctl logs"
+  echo "   一键卸载：     veil-ctl uninstall"
+  echo ""
+}
+
+usage() {
+  cat <<EOF
+Veil VPS 服务端一键部署脚本
+
+1) 公网在线一行安装（推荐）：
+   bash -c "\$(curl -sSL https://raw.githubusercontent.com/${VEIL_RELEASE_REPO}/main/install-server.sh)"
+
+2) 本地推送 / 离线整包安装：
+   sudo bash install-server.sh --offline [--mode nodomain --address <VPS_IP> --name "离线节点"]
+
+3) 非交互参数模式：
+   sudo bash install-server.sh \\
+     --mode domain|nodomain \\
+     --address us1.example.com \\
+     --name "US-Pure-1" \\
+     [--binary /path/to/veil-server] \\
+     [--caddy-binary /path/to/caddy] \\
+     [--download-url https://...] \\
+     [--release-repo ${VEIL_RELEASE_REPO}] \\
+     [--version latest|v0.4.0] \\
+     [--offline] \\
+     [--cert /path/to/fullchain.pem --key /path/to/privkey.pem] \\
+     [--dns https://1.1.1.1/dns-query]
+
+4) 本地测试/模板校验：
+   bash install-server.sh --render-caddyfile domain us1.example.com /ws/v1/demo
+EOF
+}
+
+main() {
+  local mode=""
+  local address=""
+  local node_name=""
+  local binary_src=""
+  local caddy_src=""
+  local download_url=""
+  local release_repo="${VEIL_RELEASE_REPO}"
+  local release_ver="${VEIL_RELEASE_VERSION}"
+  local offline="false"
+  local custom_cert=""
+  local custom_key=""
+  local dns_upstream="https://1.1.1.1/dns-query"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --mode)         mode="${2:-}"; shift 2 ;;
+      --address)      address="${2:-}"; shift 2 ;;
+      --name)         node_name="${2:-}"; shift 2 ;;
+      --binary)       binary_src="${2:-}"; shift 2 ;;
+      --caddy-binary) caddy_src="${2:-}"; shift 2 ;;
+      --download-url) download_url="${2:-}"; shift 2 ;;
+      --release-repo) release_repo="${2:-}"; shift 2 ;;
+      --version)      release_ver="${2:-}"; shift 2 ;;
+      --offline)      offline="true"; shift 1 ;;
+      --cert)         custom_cert="${2:-}"; shift 2 ;;
+      --key)          custom_key="${2:-}"; shift 2 ;;
+      --dns)          dns_upstream="${2:-}"; shift 2 ;;
+      --render-caddyfile)
+        render_caddyfile "${2:-domain}" "${3:-example.com}" "${4:-/ws/v1/demo}" "${5:-}" "${6:-}"
+        exit 0
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "未知参数: $1（使用 --help 查看用法）"
+        ;;
+    esac
+  done
+
+  if [[ -n "${custom_cert}" || -n "${custom_key}" ]]; then
+    [[ -f "${custom_cert}" && -f "${custom_key}" ]] || die "使用自定义证书时必须同时提供有效的 --cert 与 --key 文件"
+  fi
+
+  require_root
+  detect_os
+
+  echo -e "${BOLD}${CYAN}"
+  echo "  __     __   _ _ "
+  echo "  \\ \\   / /__(_) |"
+  echo "   \\ \\ / / _ \\ | |"
+  echo "    \\ V /  __/ | |"
+  echo "     \\_/ \\___|_|_|  VPS 服务端一键安装向导"
+  echo -e "${NC}"
+
+  # 1. 交互式问答（若未通过参数传入）
+  if [[ -z "${mode}" ]]; then
+    echo "请选择部署模式："
+    if [[ "${offline}" == "true" ]]; then
+      echo "  1) 域名模式（离线模式需配合 --cert / --key 提供已有 HTTPS 证书）"
+      echo "  2) 免域名自签名模式（推荐用于纯离线环境：IP + 自签名证书 + SHA-256 指纹固定）"
+      local choice=""
+      prompt_read choice "请输入选项 [1/2，默认 2]: "
+      case "${choice:-2}" in
+        1) mode="domain" ;;
+        *) mode="nodomain" ;;
+      esac
+    else
+      echo "  1) 域名模式（推荐：Caddy 自动签发免费 Let's Encrypt 正式 HTTPS 证书）"
+      echo "  2) 免域名测试模式（直接使用 VPS IP + 自签名证书 + SHA-256 指纹固定）"
+      local choice=""
+      prompt_read choice "请输入选项 [1/2，默认 1]: "
+      case "${choice:-1}" in
+        2) mode="nodomain" ;;
+        *) mode="domain" ;;
+      esac
+    fi
+  fi
+
+  if [[ "${mode}" == "domain" ]]; then
+    while [[ -z "${address}" ]]; do
+      prompt_read address "请输入已解析到本机的域名（例如 us1.example.com）: "
+      address="$(echo "${address}" | tr -d '[:space:]')"
+    done
+  else
+    local detected_ip
+    detected_ip="$(detect_public_ip "${offline}")"
+    if [[ -z "${address}" ]]; then
+      prompt_read address "请输入 VPS 公网 IP [默认 ${detected_ip}]: "
+      address="${address:-${detected_ip}}"
+      address="$(echo "${address}" | tr -d '[:space:]')"
+      [[ -n "${address}" ]] || die "未能检测到公网 IP，请手动输入"
+    fi
+  fi
+
+  if [[ -z "${node_name}" ]]; then
+    prompt_read node_name "请给该节点起个名字 [默认 Veil-${address}]: "
+    node_name="${node_name:-Veil-${address}}"
+  fi
+
+  # 2. BBR + 依赖 + Caddy + veil-server + 伪装站
+  enable_bbr
+  install_packages "${offline}"
+  install_caddy "${offline}" "${caddy_src}"
+  install_veil_binary "${binary_src}" "${download_url}" "${offline}" "${release_repo}" "${release_ver}"
+  deploy_decoy_site
+
+  # 3. 初始化 Veil 配置（随机 32B PSK + 随机隐藏路径）
+  mkdir -p "${VEIL_ETC}" /etc/caddy
+  info "正在生成独立 32 字节 PSK 与随机隐藏 WSS 路径..."
+  local caddy_cert=""
+  local caddy_key=""
+
+  if [[ -n "${custom_cert}" ]]; then
+    cp -f "${custom_cert}" /etc/caddy/veil-cert.pem
+    cp -f "${custom_key}" /etc/caddy/veil-key.pem
+    if id -u caddy >/dev/null 2>&1; then
+      chown caddy:caddy /etc/caddy/veil-cert.pem /etc/caddy/veil-key.pem
+    fi
+    chmod 0644 /etc/caddy/veil-cert.pem
+    chmod 0600 /etc/caddy/veil-key.pem
+    caddy_cert="/etc/caddy/veil-cert.pem"
+    caddy_key="/etc/caddy/veil-key.pem"
+
+    "${VEIL_BIN}" init \
+      -c "${VEIL_CFG}" \
+      --listen "${VEIL_LISTEN}" \
+      --address "${address}" \
+      --port 443 \
+      --name "${node_name}" \
+      --dns "${dns_upstream}" \
+      --quiet >/dev/null
+  elif [[ "${mode}" == "nodomain" ]]; then
+    # 生成供 Caddy 使用的自签名证书并把 SHA-256 指纹写入 server.json
+    # --tls-external 表示由 Caddy 终止 TLS，veil-server 在 127.0.0.1:8443 仅接收反代流量
+    "${VEIL_BIN}" init \
+      -c "${VEIL_CFG}" \
+      --listen "${VEIL_LISTEN}" \
+      --address "${address}" \
+      --port 443 \
+      --name "${node_name}" \
+      --dns "${dns_upstream}" \
+      --self-signed \
+      --tls-external \
+      --cert /etc/caddy/veil-cert.pem \
+      --key /etc/caddy/veil-key.pem \
+      --quiet >/dev/null
+
+    if id -u caddy >/dev/null 2>&1; then
+      chown caddy:caddy /etc/caddy/veil-cert.pem /etc/caddy/veil-key.pem
+    fi
+    chmod 0644 /etc/caddy/veil-cert.pem
+    chmod 0600 /etc/caddy/veil-key.pem
+    caddy_cert="/etc/caddy/veil-cert.pem"
+    caddy_key="/etc/caddy/veil-key.pem"
+  else
+    "${VEIL_BIN}" init \
+      -c "${VEIL_CFG}" \
+      --listen "${VEIL_LISTEN}" \
+      --address "${address}" \
+      --port 443 \
+      --name "${node_name}" \
+      --dns "${dns_upstream}" \
+      --quiet >/dev/null
+  fi
+
+  # 提取生成的隐藏路径
+  local ws_path
+  ws_path="$(grep -E '"ws_path"' "${VEIL_CFG}" | head -n1 | sed -E 's/.*"ws_path"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
+  [[ -n "${ws_path}" ]] || die "无法从 ${VEIL_CFG} 读取 ws_path"
+
+  # 4. 生成 Caddyfile 并重启 Caddy
+  info "正在生成 Caddy 配置 (${CADDYFILE})..."
+  if [[ -f "${CADDYFILE}" ]]; then
+    cp -f "${CADDYFILE}" "${CADDYFILE}.bak.$(date +%s)"
+  fi
+  render_caddyfile "${mode}" "${address}" "${ws_path}" "${caddy_cert}" "${caddy_key}" > "${CADDYFILE}"
+
+  # 5. 注册 systemd 与防火墙
+  configure_systemd
+  configure_firewall
+  install_ctl_helper
+
+  info "正在校验并启动 Caddy..."
+  caddy validate --config "${CADDYFILE}" >/dev/null 2>&1 || warn "Caddy 配置校验提示，请查看 systemctl status caddy"
+  if has_systemd; then
+    systemctl enable --now caddy.service
+    systemctl reload-or-restart caddy.service
+    ok "Caddy 已运行，443 伪装站与隐藏 WSS 转发已就绪"
+  else
+    warn "当前环境未运行 systemd，跳过 systemctl 启动 Caddy"
+  fi
+
+  print_summary
+}
+
+main "$@"

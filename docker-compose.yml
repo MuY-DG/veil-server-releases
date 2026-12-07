@@ -1,0 +1,67 @@
+# Veil Server Docker Compose Deployment (veil-server + Caddy 443 decoy & auto HTTPS)
+#
+# Quick start on any Docker-enabled VPS:
+#   1. Create a .env file next to this docker-compose.yml:
+#        VEIL_DOMAIN=us1.example.com
+#        VEIL_NODE_NAME=US-Docker-1
+#      (Or for IP/self-signed testing without a domain:
+#        VEIL_MODE=nodomain
+#        VEIL_PUBLIC_ADDR=<YOUR_VPS_IP>
+#        VEIL_NODE_NAME=Docker-Test-1)
+#   2. Start both containers:
+#        docker compose up -d
+#   3. Print your veil:// link and terminal QR code:
+#        docker compose logs veil-server
+#   4. Rotate PSK anytime:
+#        docker compose exec veil-server veil-server rotate-psk -c /etc/veil/server.json
+#        docker compose restart veil-server
+
+services:
+  veil-server:
+    image: ghcr.io/muy-dg/veil-server:latest
+    container_name: veil-server
+    restart: unless-stopped
+    environment:
+      VEIL_MODE: "${VEIL_MODE:-domain}"
+      VEIL_DOMAIN: "${VEIL_DOMAIN:-}"
+      VEIL_PUBLIC_ADDR: "${VEIL_PUBLIC_ADDR:-}"
+      VEIL_PUBLIC_PORT: "${VEIL_PUBLIC_PORT:-443}"
+      VEIL_NODE_NAME: "${VEIL_NODE_NAME:-}"
+      VEIL_DNS: "${VEIL_DNS:-https://1.1.1.1/dns-query}"
+    volumes:
+      - veil_data:/etc/veil
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /etc/veil/caddy/Caddyfile && test -s /etc/veil/server.json"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    networks:
+      - veil_net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: veil-caddy
+    restart: unless-stopped
+    depends_on:
+      veil-server:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    command: ["caddy", "run", "--config", "/etc/veil/caddy/Caddyfile", "--adapter", "caddyfile"]
+    volumes:
+      - veil_data:/etc/veil:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - veil_net
+
+volumes:
+  veil_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  veil_net:
+    driver: bridge

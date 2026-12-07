@@ -1,0 +1,36 @@
+# ==============================================================================
+# Veil + 已有 OpenResty / Nginx / 1Panel 共用 443 端口反向代理配置模板
+# ==============================================================================
+# 适用场景：目标 VPS 的 80/443 端口已经被 1Panel OpenResty 或现有 Nginx 网站占用，
+#          不想再额外部署 Caddy。
+#
+# 步骤：
+#   1. 仅运行 veil-server（监听本机 127.0.0.1:8443）：
+#      - 原生方式：veil-server init -c /etc/veil/server.json --listen 127.0.0.1:8443 --address your.domain.com --port 443
+#                  veil-server serve -c /etc/veil/server.json
+#      - Docker 方式：docker run -d --name veil-server --restart unless-stopped \
+#                       -p 127.0.0.1:8443:8443 -v veil_data:/etc/veil \
+#                       -e VEIL_DOMAIN=your.domain.com ghcr.io/muy-dg/veil-server:latest
+#   2. 查看生成的隐藏 ws_path（例如 /ws/v1/xxxxxxxxxxxx）：
+#      grep ws_path /etc/veil/server.json
+#   3. 在 1Panel -> 网站 -> 对应 HTTPS 站点 -> 配置文件（server { listen 443 ssl http2; ... }）内
+#      加入下方 location 块并重载 OpenResty/Nginx 即可！
+#      （兼容 Veil Protocol v1/v2，同时支持 WebSocket 升级与 HTTP/2 双向流传输）
+
+location = /ws/v1/REPLACE_WITH_YOUR_WS_PATH {
+    proxy_pass http://127.0.0.1:8443;
+    proxy_http_version 1.1;
+
+    # 透传 WebSocket 升级头、HTTP/2 流式请求体与私有鉴权 Cookie
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+    # 长连接隧道防超时与零缓冲流式传输（H2 POST 双向流必需关闭缓冲）
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+    proxy_request_buffering off;
+}
