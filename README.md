@@ -4,8 +4,16 @@ Public server distribution repository for Veil (VPS one-line installer, static d
 
 ## 1. One-Line VPS Server Install (Recommended)
 
+Overseas VPS (direct GitHub):
+
 ```bash
 bash -c "$(curl -sSL https://raw.githubusercontent.com/MuY-DG/veil-server-releases/main/install-server.sh)"
+```
+
+Mainland China / GitHub-restricted servers (mirror accelerated + domestic DoH DNS):
+
+```bash
+bash -c "$(curl -fsSL https://edgeone.gh-proxy.org/https://raw.githubusercontent.com/MuY-DG/veil-server-releases/main/install-server.sh)" -- --cn
 ```
 
 ## 2. Pure Offline VPS Install (Air-Gapped)

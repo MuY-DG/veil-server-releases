@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Veil 服务端一键部署与运维脚本 (Ubuntu / Debian / Rocky / Alma / CentOS)
-# 支持三种运行方式：
-#   1. 公网在线一行安装：bash -c "$(curl -sSL https://raw.githubusercontent.com/MuY-DG/veil-server-releases/main/install-server.sh)"
-#   2. 本地推送安装：    sudo bash install-server.sh --binary ./veil-server-linux-amd64
-#   3. 纯离线安装：      sudo bash install-server.sh --offline（使用离线整包内的 veil-server 与 caddy，全程零外网依赖）
+# 支持四种运行方式：
+#   1. 海外 VPS 在线一行安装：bash -c "$(curl -sSL https://raw.githubusercontent.com/MuY-DG/veil-server-releases/main/install-server.sh)"
+#   2. 国内 VPS 加速一行安装：bash -c "$(curl -fsSL https://edgeone.gh-proxy.org/https://raw.githubusercontent.com/MuY-DG/veil-server-releases/main/install-server.sh)" -- --cn
+#   3. 本地推送安装：        sudo bash install-server.sh --binary ./veil-server-linux-amd64
+#   4. 纯离线安装：          sudo bash install-server.sh --offline（使用离线整包内的 veil-server 与 caddy，全程零外网依赖）
 #
 # 功能：
 #   - 中文交互问答：域名模式（Caddy 自动 Let's Encrypt HTTPS）、免域名测试模式（自签名 + SHA-256 指纹固定）、自定义证书模式
@@ -17,6 +18,16 @@ set -euo pipefail
 
 VEIL_RELEASE_REPO="${VEIL_RELEASE_REPO:-MuY-DG/veil-server-releases}"
 VEIL_RELEASE_VERSION="${VEIL_RELEASE_VERSION:-latest}"
+VEIL_GH_PROXY="${VEIL_GH_PROXY:-}"
+VEIL_CN_MODE="${VEIL_CN_MODE:-false}"
+CADDY_FALLBACK_VERSION="${CADDY_FALLBACK_VERSION:-2.11.9}"
+DEFAULT_GH_PROXIES=(
+  "https://edgeone.gh-proxy.org/"
+  "https://gh-proxy.org/"
+  "https://gh-proxy.com/"
+  "https://ghfast.top/"
+  "https://githubproxy.cc/"
+)
 
 VEIL_BIN="/usr/local/bin/veil-server"
 VEIL_CTL="/usr/local/bin/veil-ctl"
@@ -91,10 +102,17 @@ detect_os() {
 
 detect_public_ip() {
   local offline="${1:-false}"
+  local cn_mode="${2:-false}"
   local ip=""
+  local urls=()
+  if [[ "${cn_mode}" == "true" ]]; then
+    urls=("https://api-ipv4.ip.sb/ip" "https://4.ipw.cn" "https://api.ipify.org" "https://ifconfig.me/ip")
+  else
+    urls=("https://api.ipify.org" "https://ifconfig.me/ip" "https://ipv4.icanhazip.com" "https://api-ipv4.ip.sb/ip")
+  fi
   if [[ "${offline}" != "true" ]] && command -v curl >/dev/null 2>&1; then
-    for url in "https://api.ipify.org" "https://ifconfig.me/ip" "https://ipv4.icanhazip.com"; do
-      ip="$(curl -4fsS --max-time 4 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+    for url in "${urls[@]}"; do
+      ip="$(curl -4fsS --connect-timeout 3 --max-time 4 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
       if [[ "${ip}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo "${ip}"
         return 0
@@ -102,6 +120,92 @@ detect_public_ip() {
     done
   fi
   hostname -I 2>/dev/null | awk '{print $1}' || echo "127.0.0.1"
+}
+
+normalize_gh_proxy() {
+  local p="${1:-}"
+  p="${p#"${p%%[![:space:]]*}"}"
+  p="${p%"${p##*[![:space:]]}"}"
+  if [[ -z "${p}" || "${p}" == "none" || "${p}" == "off" ]]; then
+    echo ""
+    return 0
+  fi
+  [[ "${p}" == */ ]] || p="${p}/"
+  echo "${p}"
+}
+
+is_github_direct_url() {
+  [[ "${1:-}" =~ ^https://(github\.com|raw\.githubusercontent\.com|api\.github\.com)/ ]]
+}
+
+is_elf_binary() {
+  local file="${1:-}"
+  [[ -s "${file}" ]] || return 1
+  local magic
+  magic="$(head -c 4 "${file}" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d '[:space:]' || true)"
+  [[ "${magic}" == "7f454c46" ]]
+}
+
+github_download_prefixes() {
+  local raw_proxy="${1:-}"
+  local cn_mode="${2:-false}"
+  local allow_proxy="${3:-true}"
+  local norm_proxy
+  norm_proxy="$(normalize_gh_proxy "${raw_proxy}")"
+
+  if [[ "${raw_proxy}" == "none" || "${raw_proxy}" == "off" || "${allow_proxy}" != "true" ]]; then
+    echo "DIRECT"
+    return 0
+  fi
+
+  local m
+  if [[ -n "${norm_proxy}" ]]; then
+    echo "${norm_proxy}"
+    for m in "${DEFAULT_GH_PROXIES[@]}"; do
+      [[ "${m}" == "${norm_proxy}" ]] || echo "${m}"
+    done
+    echo "DIRECT"
+  elif [[ "${cn_mode}" == "true" ]]; then
+    for m in "${DEFAULT_GH_PROXIES[@]}"; do
+      echo "${m}"
+    done
+    echo "DIRECT"
+  else
+    echo "DIRECT"
+    for m in "${DEFAULT_GH_PROXIES[@]}"; do
+      echo "${m}"
+    done
+  fi
+}
+
+apply_github_prefix() {
+  local prefix="$1"
+  local url="$2"
+  if [[ "${prefix}" == "DIRECT" || -z "${prefix}" ]]; then
+    echo "${url}"
+  else
+    echo "${prefix}${url}"
+  fi
+}
+
+curl_download_file() {
+  local url="$1"
+  local out_file="$2"
+  local mode="${3:-binary}"
+  local use_token="${4:-false}"
+  local curl_opts=(-fsSL)
+
+  if [[ "${mode}" == "meta" ]]; then
+    curl_opts+=(--connect-timeout 8 --max-time 20)
+  else
+    curl_opts+=(--connect-timeout 10 --speed-time 15 --speed-limit 4096 --max-time 240)
+  fi
+
+  if [[ "${use_token}" == "true" && -n "${GITHUB_TOKEN:-}" ]] && is_github_direct_url "${url}"; then
+    curl "${curl_opts[@]}" -H "Authorization: Bearer ${GITHUB_TOKEN}" "${url}" -o "${out_file}"
+  else
+    curl "${curl_opts[@]}" "${url}" -o "${out_file}"
+  fi
 }
 
 enable_bbr() {
@@ -181,9 +285,94 @@ EOF
   fi
 }
 
+install_caddy_via_pkgmgr() {
+  if command -v apt-get >/dev/null 2>&1; then
+    local keyring="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
+    local repo_list="/etc/apt/sources.list.d/caddy-stable.list"
+    local key_tmp list_tmp
+    key_tmp="$(mktemp)"
+    list_tmp="$(mktemp)"
+    if curl -1fsSL --connect-timeout 10 --max-time 30 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' -o "${key_tmp}" \
+      && gpg --batch --yes --dearmor -o "${keyring}" "${key_tmp}" \
+      && chmod 0644 "${keyring}" \
+      && curl -1fsSL --connect-timeout 10 --max-time 30 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' -o "${list_tmp}" \
+      && install -m 0644 "${list_tmp}" "${repo_list}" \
+      && apt-get -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 update -qq \
+      && apt-get -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 install -y -qq caddy; then
+      rm -f "${key_tmp}" "${list_tmp}"
+      return 0
+    fi
+    rm -f "${key_tmp}" "${list_tmp}" "${repo_list}"
+    return 1
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q 'dnf-command(copr)' || true
+    dnf copr enable -y @caddy/caddy || true
+    dnf install -y -q caddy && return 0
+    return 1
+  fi
+  return 1
+}
+
+install_caddy_from_github() {
+  local gh_proxy="${1:-}"
+  local cn_mode="${2:-false}"
+  local ver="${CADDY_FALLBACK_VERSION}"
+  local tar_name="caddy_${ver}_linux_${GO_ARCH}.tar.gz"
+  local tar_url="https://github.com/caddyserver/caddy/releases/download/v${ver}/${tar_name}"
+  local sums_url="https://github.com/caddyserver/caddy/releases/download/v${ver}/caddy_${ver}_checksums.txt"
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+
+  local prefix eff_url eff_sums sums_tmp expected_hash actual_hash
+  while IFS= read -r prefix; do
+    [[ -n "${prefix}" ]] || continue
+    eff_url="$(apply_github_prefix "${prefix}" "${tar_url}")"
+    if [[ "${prefix}" == "DIRECT" ]]; then
+      info "正在从 GitHub Release 直连下载官方静态 Caddy v${ver} (${GO_ARCH})..."
+    else
+      info "正在通过加速镜像 (${prefix}) 下载官方静态 Caddy v${ver} (${GO_ARCH})..."
+    fi
+
+    rm -f "${tmp_dir}/${tar_name}" "${tmp_dir}/caddy"
+    if ! curl_download_file "${eff_url}" "${tmp_dir}/${tar_name}" "binary" "false"; then
+      warn "下载 Caddy 失败 (${eff_url})，尝试下一个源..."
+      continue
+    fi
+
+    if command -v sha512sum >/dev/null 2>&1; then
+      sums_tmp="${tmp_dir}/checksums.txt"
+      eff_sums="$(apply_github_prefix "${prefix}" "${sums_url}")"
+      if curl_download_file "${eff_sums}" "${sums_tmp}" "meta" "false" 2>/dev/null; then
+        expected_hash="$(awk -v f="${tar_name}" '$2 == f || $2 == ("*" f) || $2 == ("./" f) {print $1; exit}' "${sums_tmp}")"
+        if [[ -n "${expected_hash}" ]]; then
+          actual_hash="$(sha512sum "${tmp_dir}/${tar_name}" | awk '{print $1}')"
+          if [[ "${actual_hash}" != "${expected_hash}" ]]; then
+            warn "Caddy SHA-512 校验不匹配（源: ${prefix}），跳过该源"
+            continue
+          fi
+          ok "Caddy SHA-512 完整性校验通过 (${tar_name})"
+        fi
+      fi
+    fi
+
+    if tar -xzf "${tmp_dir}/${tar_name}" -C "${tmp_dir}" caddy 2>/dev/null && is_elf_binary "${tmp_dir}/caddy"; then
+      install -m 0755 "${tmp_dir}/caddy" /usr/bin/caddy
+      rm -rf "${tmp_dir}"
+      install_caddy_systemd_unit
+      return 0
+    fi
+    warn "解压 Caddy 失败或文件无效（源: ${prefix}），尝试下一个源..."
+  done < <(github_download_prefixes "${gh_proxy}" "${cn_mode}" "true")
+
+  rm -rf "${tmp_dir}"
+  return 1
+}
+
 install_caddy() {
   local offline="${1:-false}"
   local caddy_src="${2:-}"
+  local gh_proxy="${3:-${VEIL_GH_PROXY}}"
+  local cn_mode="${4:-${VEIL_CN_MODE}}"
 
   if command -v caddy >/dev/null 2>&1; then
     ok "Caddy 已安装: $(caddy version)"
@@ -214,17 +403,10 @@ install_caddy() {
   fi
 
   info "正在在线安装 Caddy Web 服务器（用于 443 伪装站与自动 HTTPS）..."
-  if command -v apt-get >/dev/null 2>&1; then
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
-    apt-get update -qq
-    apt-get install -y -qq caddy
-  elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y -q 'dnf-command(copr)' || true
-    dnf copr enable -y @caddy/caddy || true
-    dnf install -y -q caddy
-  else
-    die "无法自动安装 Caddy，请先手动安装 Caddy 或使用离线整包重跑脚本"
+  if ! install_caddy_via_pkgmgr; then
+    warn "官方软件源安装 Caddy 失败或超时，自动切换为 GitHub 静态二进制安装..."
+    install_caddy_from_github "${gh_proxy}" "${cn_mode}" \
+      || die "无法自动安装 Caddy，请先手动安装 Caddy、指定 --gh-proxy，或使用离线整包重跑脚本"
   fi
   ok "Caddy 安装完成: $(caddy version)"
 }
@@ -233,6 +415,7 @@ verify_sha256() {
   local file="$1"
   local checksums_url="$2"
   local expected_name="$3"
+  local use_token="${4:-false}"
 
   if ! command -v sha256sum >/dev/null 2>&1 || [[ -z "${checksums_url}" ]]; then
     return 0
@@ -240,7 +423,7 @@ verify_sha256() {
 
   local sums_tmp
   sums_tmp="$(mktemp)"
-  if curl -fsSL --max-time 15 "${checksums_url}" -o "${sums_tmp}" 2>/dev/null; then
+  if curl_download_file "${checksums_url}" "${sums_tmp}" "meta" "${use_token}" 2>/dev/null; then
     local expected_hash actual_hash
     expected_hash="$(awk -v f="${expected_name}" '$2 == f || $2 == ("*" f) || $2 == ("./" f) {print $1; exit}' "${sums_tmp}")"
     rm -f "${sums_tmp}"
@@ -248,14 +431,17 @@ verify_sha256() {
       actual_hash="$(sha256sum "${file}" | awk '{print $1}')"
       if [[ "${actual_hash}" != "${expected_hash}" ]]; then
         rm -f "${file}"
-        die "SHA-256 校验失败！预期=${expected_hash}，实际=${actual_hash}"
+        err "SHA-256 校验失败！预期=${expected_hash}，实际=${actual_hash}"
+        return 1
       fi
       ok "SHA-256 完整性校验通过 (${expected_name})"
+      return 0
     fi
   else
     rm -f "${sums_tmp}"
     warn "未获取到 SHA256SUMS.txt，跳过哈希校验"
   fi
+  return 0
 }
 
 install_veil_binary() {
@@ -264,10 +450,8 @@ install_veil_binary() {
   local offline="${3:-false}"
   local release_repo="${4:-${VEIL_RELEASE_REPO}}"
   local release_ver="${5:-${VEIL_RELEASE_VERSION}}"
-  local token_hdr=()
-  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    token_hdr=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-  fi
+  local gh_proxy="${6:-${VEIL_GH_PROXY}}"
+  local cn_mode="${7:-${VEIL_CN_MODE}}"
 
   # 1. 显式指定本地二进制
   if [[ -n "${binary_src}" ]]; then
@@ -290,7 +474,14 @@ install_veil_binary() {
   if [[ -n "${download_url}" ]]; then
     [[ "${offline}" != "true" ]] || die "纯离线模式无法从 URL 下载二进制: ${download_url}"
     info "正在从 ${download_url} 下载 veil-server..."
-    curl -fsSL "${token_hdr[@]}" "${download_url}" -o "${VEIL_BIN}.tmp"
+    if ! curl_download_file "${download_url}" "${VEIL_BIN}.tmp" "binary" "true"; then
+      rm -f "${VEIL_BIN}.tmp"
+      die "从 ${download_url} 下载 veil-server 失败"
+    fi
+    if ! is_elf_binary "${VEIL_BIN}.tmp"; then
+      rm -f "${VEIL_BIN}.tmp"
+      die "下载的文件不是有效的 Linux ELF 可执行文件: ${download_url}"
+    fi
     install -m 0755 "${VEIL_BIN}.tmp" "${VEIL_BIN}"
     rm -f "${VEIL_BIN}.tmp"
     ok "已下载安装 veil-server: ${VEIL_BIN}"
@@ -309,7 +500,7 @@ install_veil_binary() {
     fi
   fi
 
-  # 5. 默认公网在线下载（GitHub Releases，按 CPU 架构自动匹配并做 SHA-256 校验）
+  # 5. 默认公网在线下载（GitHub Releases，支持超时自动回退国内加速镜像并校验 ELF 与 SHA-256）
   if [[ "${offline}" != "true" && -n "${release_repo}" ]]; then
     local asset_name="veil-server-linux-${GO_ARCH}"
     local base_url
@@ -321,17 +512,49 @@ install_veil_binary() {
     local asset_url="${base_url}/${asset_name}"
     local sums_url="${base_url}/SHA256SUMS.txt"
 
-    info "正在从 GitHub Release (${release_repo}@${release_ver}) 下载 ${asset_name}..."
-    if curl -fsSL "${token_hdr[@]}" "${asset_url}" -o "${VEIL_BIN}.tmp"; then
-      verify_sha256 "${VEIL_BIN}.tmp" "${sums_url}" "${asset_name}"
+    # 若设置了 GITHUB_TOKEN 且未显式指定代理，仅直连 GitHub（避免私有仓鉴权令牌暴露给第三方镜像）
+    local allow_proxy="true"
+    if [[ -n "${GITHUB_TOKEN:-}" && -z "${gh_proxy}" && "${cn_mode}" != "true" ]]; then
+      allow_proxy="false"
+    fi
+
+    local prefix eff_asset_url eff_sums_url use_tok
+    while IFS= read -r prefix; do
+      [[ -n "${prefix}" ]] || continue
+      eff_asset_url="$(apply_github_prefix "${prefix}" "${asset_url}")"
+      eff_sums_url="$(apply_github_prefix "${prefix}" "${sums_url}")"
+      use_tok="false"
+      if [[ "${prefix}" == "DIRECT" ]]; then
+        use_tok="true"
+        info "正在从 GitHub Release (${release_repo}@${release_ver}) 直连下载 ${asset_name}..."
+      else
+        info "正在通过 GitHub 加速镜像 (${prefix}) 下载 ${asset_name}..."
+      fi
+
+      rm -f "${VEIL_BIN}.tmp"
+      if ! curl_download_file "${eff_asset_url}" "${VEIL_BIN}.tmp" "binary" "${use_tok}"; then
+        rm -f "${VEIL_BIN}.tmp"
+        warn "下载失败或超时 (${eff_asset_url})，尝试下一个源..."
+        continue
+      fi
+
+      if ! is_elf_binary "${VEIL_BIN}.tmp"; then
+        rm -f "${VEIL_BIN}.tmp"
+        warn "下载结果不是有效的 Linux ELF 二进制（源: ${prefix}），尝试下一个源..."
+        continue
+      fi
+
+      if ! verify_sha256 "${VEIL_BIN}.tmp" "${eff_sums_url}" "${asset_name}" "${use_tok}"; then
+        rm -f "${VEIL_BIN}.tmp"
+        warn "该下载源 SHA-256 校验未通过（源: ${prefix}），尝试下一个源..."
+        continue
+      fi
+
       install -m 0755 "${VEIL_BIN}.tmp" "${VEIL_BIN}"
       rm -f "${VEIL_BIN}.tmp"
       ok "已在线下载并安装 veil-server: ${VEIL_BIN}"
       return 0
-    else
-      rm -f "${VEIL_BIN}.tmp"
-      warn "在线下载 ${asset_url} 失败"
-    fi
+    done < <(github_download_prefixes "${gh_proxy}" "${cn_mode}" "${allow_proxy}")
   fi
 
   if [[ -x "${VEIL_BIN}" ]]; then
@@ -339,7 +562,7 @@ install_veil_binary() {
     return 0
   fi
 
-  die "未找到 veil-server 二进制文件。请通过 --binary /path/to/veil-server、--download-url <URL> 指定，或使用离线整包。"
+  die "未找到 veil-server 二进制文件。可尝试 --cn、--gh-proxy https://edgeone.gh-proxy.org/、--binary /path/to/veil-server、--download-url <URL>，或使用离线整包。"
 }
 
 deploy_decoy_site() {
@@ -702,27 +925,32 @@ usage() {
   cat <<EOF
 Veil VPS 服务端一键部署脚本
 
-1) 公网在线一行安装（推荐）：
+1) 海外 VPS 在线一行安装（推荐，直连 GitHub）：
    bash -c "\$(curl -sSL https://raw.githubusercontent.com/${VEIL_RELEASE_REPO}/main/install-server.sh)"
 
-2) 本地推送 / 离线整包安装：
+2) 国内服务器 / GitHub 受限网络加速一行安装（自动走加速镜像 + 切换国内 DoH DNS）：
+   bash -c "\$(curl -fsSL https://edgeone.gh-proxy.org/https://raw.githubusercontent.com/${VEIL_RELEASE_REPO}/main/install-server.sh)" -- --cn
+
+3) 本地推送 / 离线整包安装：
    sudo bash install-server.sh --offline [--mode nodomain --address <VPS_IP> --name "离线节点"]
 
-3) 非交互参数模式：
+4) 非交互参数模式：
    sudo bash install-server.sh \\
      --mode domain|nodomain \\
      --address us1.example.com \\
      --name "US-Pure-1" \\
+     [--cn] \\
+     [--gh-proxy https://edgeone.gh-proxy.org/|none] \\
      [--binary /path/to/veil-server] \\
      [--caddy-binary /path/to/caddy] \\
      [--download-url https://...] \\
      [--release-repo ${VEIL_RELEASE_REPO}] \\
-     [--version latest|v0.4.0] \\
+     [--version latest|v1.0.1] \\
      [--offline] \\
      [--cert /path/to/fullchain.pem --key /path/to/privkey.pem] \\
      [--dns https://1.1.1.1/dns-query]
 
-4) 本地测试/模板校验：
+5) 本地测试/模板校验：
    bash install-server.sh --render-caddyfile domain us1.example.com /ws/v1/demo
 EOF
 }
@@ -736,10 +964,13 @@ main() {
   local download_url=""
   local release_repo="${VEIL_RELEASE_REPO}"
   local release_ver="${VEIL_RELEASE_VERSION}"
+  local gh_proxy="${VEIL_GH_PROXY}"
+  local cn_mode="${VEIL_CN_MODE}"
   local offline="false"
   local custom_cert=""
   local custom_key=""
   local dns_upstream="https://1.1.1.1/dns-query"
+  local dns_explicit="false"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -751,10 +982,12 @@ main() {
       --download-url) download_url="${2:-}"; shift 2 ;;
       --release-repo) release_repo="${2:-}"; shift 2 ;;
       --version)      release_ver="${2:-}"; shift 2 ;;
+      --gh-proxy)     gh_proxy="${2:-}"; shift 2 ;;
+      --cn)           cn_mode="true"; shift 1 ;;
       --offline)      offline="true"; shift 1 ;;
       --cert)         custom_cert="${2:-}"; shift 2 ;;
       --key)          custom_key="${2:-}"; shift 2 ;;
-      --dns)          dns_upstream="${2:-}"; shift 2 ;;
+      --dns)          dns_upstream="${2:-}"; dns_explicit="true"; shift 2 ;;
       --render-caddyfile)
         render_caddyfile "${2:-domain}" "${3:-example.com}" "${4:-/ws/v1/demo}" "${5:-}" "${6:-}"
         exit 0
@@ -768,6 +1001,10 @@ main() {
         ;;
     esac
   done
+
+  if [[ "${cn_mode}" == "true" && "${dns_explicit}" != "true" ]]; then
+    dns_upstream="https://223.5.5.5/dns-query"
+  fi
 
   if [[ -n "${custom_cert}" || -n "${custom_key}" ]]; then
     [[ -f "${custom_cert}" && -f "${custom_key}" ]] || die "使用自定义证书时必须同时提供有效的 --cert 与 --key 文件"
@@ -815,7 +1052,7 @@ main() {
     done
   else
     local detected_ip
-    detected_ip="$(detect_public_ip "${offline}")"
+    detected_ip="$(detect_public_ip "${offline}" "${cn_mode}")"
     if [[ -z "${address}" ]]; then
       prompt_read address "请输入 VPS 公网 IP [默认 ${detected_ip}]: "
       address="${address:-${detected_ip}}"
@@ -829,11 +1066,17 @@ main() {
     node_name="${node_name:-Veil-${address}}"
   fi
 
+  if [[ "${cn_mode}" == "true" ]]; then
+    info "已启用国内加速模式 (--cn)：优先走 GitHub 加速镜像，默认上游 DNS 为 ${dns_upstream}"
+  elif [[ -n "${gh_proxy}" && "${gh_proxy}" != "none" && "${gh_proxy}" != "off" ]]; then
+    info "已配置自定义 GitHub 加速镜像: $(normalize_gh_proxy "${gh_proxy}")"
+  fi
+
   # 2. BBR + 依赖 + Caddy + veil-server + 伪装站
   enable_bbr
   install_packages "${offline}"
-  install_caddy "${offline}" "${caddy_src}"
-  install_veil_binary "${binary_src}" "${download_url}" "${offline}" "${release_repo}" "${release_ver}"
+  install_caddy "${offline}" "${caddy_src}" "${gh_proxy}" "${cn_mode}"
+  install_veil_binary "${binary_src}" "${download_url}" "${offline}" "${release_repo}" "${release_ver}" "${gh_proxy}" "${cn_mode}"
   deploy_decoy_site
 
   # 3. 初始化 Veil 配置（随机 32B PSK + 随机隐藏路径）
