@@ -8,6 +8,7 @@
 #
 # 功能：
 #   - 中文交互问答：域名模式（Caddy 自动 Let's Encrypt HTTPS）、免域名测试模式（自签名 + SHA-256 指纹固定）、自定义证书模式
+#   - 支持自定义对外 HTTPS 端口（--port 或交互输入，默认 443），自动检测端口冲突并校验启动健康状态
 #   - 自动开启 Linux BBR + fq 拥塞控制加速
 #   - 自动安装配置 Caddy + 静态伪装站（防主动探测，非法访问返回 404）
 #   - 自动生成高强度 32 字节 PSK 与随机隐藏 WSS 路径
@@ -80,6 +81,120 @@ require_root() {
 
 has_systemd() {
   command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
+}
+
+is_valid_port() {
+  local p="${1:-}"
+  [[ "${p}" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 ))
+}
+
+# 列出正在监听指定 TCP 端口的进程（格式: "<进程名> <PID>"）
+list_tcp_port_holders() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -tlnp 2>/dev/null | awk -v p="${port}" '
+      NR > 1 && $4 ~ (":" p "$") {
+        line = $0
+        found = 0
+        while (match(line, /\("[^"]+",pid=[0-9]+/)) {
+          seg = substr(line, RSTART, RLENGTH)
+          sub(/^\("/, "", seg)
+          split(seg, parts, "\",pid=")
+          print parts[1] " " parts[2]
+          line = substr(line, RSTART + RLENGTH)
+          found = 1
+        }
+        if (!found) print "unknown -"
+      }
+    ' | sort -u
+  elif command -v netstat >/dev/null 2>&1; then
+    netstat -tlnp 2>/dev/null | awk -v p="${port}" '
+      $1 ~ /^tcp/ && $4 ~ (":" p "$") {
+        pidprog = $7
+        if (pidprog == "" || pidprog == "-") {
+          print "unknown -"
+        } else {
+          split(pidprog, parts, "/")
+          print (parts[2] != "" ? parts[2] : "unknown") " " parts[1]
+        }
+      }
+    ' | sort -u
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 {print $1 " " $2}' | sort -u
+  fi
+}
+
+# 若存在非 $2（可选允许进程名）的进程占用 TCP 端口 $1，输出占用者摘要并返回 0；否则返回 1
+port_conflict_summary() {
+  local port="$1"
+  local allowed_proc="${2:-}"
+  local holders=()
+  local proc pid
+  while read -r proc pid; do
+    [[ -n "${proc}" ]] || continue
+    if [[ -n "${allowed_proc}" && "${proc}" == "${allowed_proc}" ]]; then
+      continue
+    fi
+    if [[ -n "${pid}" && "${pid}" != "-" ]]; then
+      holders+=("${proc} (pid=${pid})")
+    else
+      holders+=("${proc}")
+    fi
+  done < <(list_tcp_port_holders "${port}")
+
+  if [[ ${#holders[@]} -gt 0 ]]; then
+    local out="${holders[0]}"
+    local i
+    for (( i = 1; i < ${#holders[@]}; i++ )); do
+      out="${out}, ${holders[${i}]}"
+    done
+    echo "${out}"
+    return 0
+  fi
+  return 1
+}
+
+# 校验预期进程 $2 是否正在监听 TCP 端口 $1（若系统缺少 ss/netstat/lsof 则跳过返回 0）
+port_listening_by_proc() {
+  local port="$1"
+  local expected_proc="$2"
+  if ! command -v ss >/dev/null 2>&1 && ! command -v netstat >/dev/null 2>&1 && ! command -v lsof >/dev/null 2>&1; then
+    return 0
+  fi
+  local proc pid
+  while read -r proc pid; do
+    [[ -n "${proc}" ]] || continue
+    if [[ "${proc}" == "${expected_proc}" || "${proc}" == "unknown" ]]; then
+      return 0
+    fi
+  done < <(list_tcp_port_holders "${port}")
+  return 1
+}
+
+suggest_free_port() {
+  local p
+  for p in 8443 2053 2083 2096 9443 10443; do
+    if ! port_conflict_summary "${p}" "caddy" >/dev/null; then
+      echo "${p}"
+      return 0
+    fi
+  done
+  echo "8443"
+}
+
+select_internal_veil_listen() {
+  local public_port="$1"
+  local p
+  for p in 8443 18443 28443 38443 48443; do
+    if [[ "${p}" == "${public_port}" ]]; then
+      continue
+    fi
+    if ! port_conflict_summary "${p}" "veil-server" >/dev/null; then
+      VEIL_LISTEN="127.0.0.1:${p}"
+      return 0
+    fi
+  done
+  VEIL_LISTEN="127.0.0.1:18443"
 }
 
 detect_os() {
@@ -602,10 +717,15 @@ render_caddyfile() {
   local ws_path="$3"     # /ws/v1/...
   local cert_file="${4:-}"
   local key_file="${5:-}"
+  local listen_port="${6:-443}"
 
   if [[ "${mode}" == "domain" && -z "${cert_file}" ]]; then
+    local site_addr="${host}"
+    if [[ "${listen_port}" != "443" ]]; then
+      site_addr="${host}:${listen_port}"
+    fi
     cat <<EOF
-${host} {
+${site_addr} {
     encode gzip zstd
 
     @veil_ws {
@@ -636,8 +756,16 @@ ${host} {
 }
 EOF
   elif [[ "${mode}" == "domain" && -n "${cert_file}" ]]; then
+    local site_addr="https://${host}"
+    if [[ "${listen_port}" != "443" ]]; then
+      site_addr="https://${host}:${listen_port}"
+    fi
     cat <<EOF
-${host} {
+{
+    auto_https off
+}
+
+${site_addr} {
     tls ${cert_file} ${key_file}
     encode gzip zstd
 
@@ -670,7 +798,11 @@ ${host} {
 EOF
   else
     cat <<EOF
-:443 {
+{
+    auto_https off
+}
+
+:${listen_port} {
     tls ${cert_file} ${key_file}
     encode gzip zstd
 
@@ -741,7 +873,13 @@ EOF
 
   if has_systemd; then
     systemctl daemon-reload
-    systemctl enable --now veil-server.service
+    systemctl enable veil-server.service >/dev/null 2>&1 || true
+    systemctl reset-failed veil-server.service >/dev/null 2>&1 || true
+    if ! systemctl restart veil-server.service; then
+      err "veil-server.service 启动失败！最近日志如下："
+      journalctl -u veil-server.service -n 20 --no-pager >&2 || true
+      die "部署失败：veil-server 无法启动"
+    fi
     ok "veil-server 服务已启动并设为开机自启"
   else
     warn "当前环境未运行 systemd（如容器环境），已写入 service 文件但跳过 systemctl 启动"
@@ -749,7 +887,14 @@ EOF
 }
 
 configure_firewall() {
-  info "正在配置系统防火墙（仅放行 SSH、80/tcp、443/tcp）..."
+  local listen_port="${1:-443}"
+  local need_port_80="${2:-true}"
+  local port_desc="${listen_port}/tcp"
+  if [[ "${need_port_80}" == "true" ]]; then
+    port_desc="80/tcp, ${listen_port}/tcp"
+  fi
+
+  info "正在配置系统防火墙（放行 SSH、${port_desc}）..."
   local ssh_port="22"
   if [[ -f /etc/ssh/sshd_config ]]; then
     local detected
@@ -759,23 +904,67 @@ configure_firewall() {
 
   if command -v ufw >/dev/null 2>&1; then
     ufw allow "${ssh_port}/tcp" >/dev/null 2>&1 || true
-    ufw allow 80/tcp >/dev/null 2>&1 || true
-    ufw allow 443/tcp >/dev/null 2>&1 || true
+    if [[ "${need_port_80}" == "true" ]]; then
+      ufw allow 80/tcp >/dev/null 2>&1 || true
+    fi
+    ufw allow "${listen_port}/tcp" >/dev/null 2>&1 || true
     if ufw status | grep -qi "Status: active"; then
-      ok "UFW 规则已更新 (放行 ${ssh_port}/tcp, 80/tcp, 443/tcp)"
+      ok "UFW 规则已更新 (放行 ${ssh_port}/tcp, ${port_desc})"
     else
       ufw --force enable >/dev/null 2>&1 || true
-      ok "UFW 防火墙已启用 (放行 ${ssh_port}/tcp, 80/tcp, 443/tcp)"
+      ok "UFW 防火墙已启用 (放行 ${ssh_port}/tcp, ${port_desc})"
     fi
   elif command -v firewall-cmd >/dev/null 2>&1 && has_systemd && systemctl is-active --quiet firewalld; then
     firewall-cmd --permanent --add-port="${ssh_port}/tcp" >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-service=http >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-service=https >/dev/null 2>&1 || true
+    if [[ "${need_port_80}" == "true" ]]; then
+      firewall-cmd --permanent --add-service=http >/dev/null 2>&1 || true
+    fi
+    firewall-cmd --permanent --add-port="${listen_port}/tcp" >/dev/null 2>&1 || true
     firewall-cmd --reload >/dev/null 2>&1 || true
-    ok "firewalld 规则已更新 (放行 ${ssh_port}/tcp, 80/tcp, 443/tcp)"
+    ok "firewalld 规则已更新 (放行 ${ssh_port}/tcp, ${port_desc})"
   else
-    warn "未检测到启用的 UFW 或 firewalld，请在云厂商安全组中确认仅放行 SSH(${ssh_port})、80、443 端口"
+    warn "未检测到启用的 UFW 或 firewalld，请在云厂商安全组中确认放行 SSH(${ssh_port})、${port_desc} 端口"
   fi
+}
+
+verify_services_healthy() {
+  local listen_port="$1"
+  local veil_port="${VEIL_LISTEN##*:}"
+
+  if ! has_systemd; then
+    return 0
+  fi
+
+  # 等待 1.5s，避免 systemd Type=notify 就绪后数毫秒内因端口冲突崩溃导致的假成功
+  sleep 1.5
+
+  if ! systemctl is-active --quiet veil-server.service; then
+    err "veil-server.service 启动后异常退出！最近日志如下："
+    journalctl -u veil-server.service -n 20 --no-pager >&2 || true
+    die "部署失败：veil-server 未处于运行状态，已中止输出导入链接与二维码。"
+  fi
+
+  if ! systemctl is-active --quiet caddy.service; then
+    err "caddy.service 启动后异常退出！最近日志如下："
+    journalctl -u caddy.service -n 25 --no-pager >&2 || true
+    die "部署失败：Caddy 未能保持运行（常见原因：端口 ${listen_port} 已被占用或证书加载失败），已中止输出导入链接与二维码。"
+  fi
+
+  if ! port_listening_by_proc "${veil_port}" "veil-server"; then
+    err "未检测到 veil-server 正在监听本地回环端口 ${veil_port}！"
+    journalctl -u veil-server.service -n 20 --no-pager >&2 || true
+    die "部署失败：veil-server 端口监听自检未通过，已中止输出导入链接与二维码。"
+  fi
+
+  if ! port_listening_by_proc "${listen_port}" "caddy"; then
+    local holder=""
+    holder="$(port_conflict_summary "${listen_port}" "" || true)"
+    err "未检测到 Caddy 正在监听对外端口 ${listen_port}（当前端口占用者: ${holder:-无}）！"
+    journalctl -u caddy.service -n 25 --no-pager >&2 || true
+    die "部署失败：Caddy 端口监听自检未通过，已中止输出导入链接与二维码。"
+  fi
+
+  ok "服务健康检查通过：veil-server (127.0.0.1:${veil_port}) 与 Caddy (:${listen_port}) 均正常运行"
 }
 
 install_ctl_helper() {
@@ -939,6 +1128,7 @@ Veil VPS 服务端一键部署脚本
      --mode domain|nodomain \\
      --address us1.example.com \\
      --name "US-Pure-1" \\
+     [--port 443] \\
      [--cn] \\
      [--gh-proxy https://edgeone.gh-proxy.org/|none] \\
      [--binary /path/to/veil-server] \\
@@ -959,6 +1149,7 @@ main() {
   local mode=""
   local address=""
   local node_name=""
+  local listen_port=""
   local binary_src=""
   local caddy_src=""
   local download_url=""
@@ -977,6 +1168,7 @@ main() {
       --mode)         mode="${2:-}"; shift 2 ;;
       --address)      address="${2:-}"; shift 2 ;;
       --name)         node_name="${2:-}"; shift 2 ;;
+      --port)         listen_port="${2:-}"; shift 2 ;;
       --binary)       binary_src="${2:-}"; shift 2 ;;
       --caddy-binary) caddy_src="${2:-}"; shift 2 ;;
       --download-url) download_url="${2:-}"; shift 2 ;;
@@ -989,7 +1181,7 @@ main() {
       --key)          custom_key="${2:-}"; shift 2 ;;
       --dns)          dns_upstream="${2:-}"; dns_explicit="true"; shift 2 ;;
       --render-caddyfile)
-        render_caddyfile "${2:-domain}" "${3:-example.com}" "${4:-/ws/v1/demo}" "${5:-}" "${6:-}"
+        render_caddyfile "${2:-domain}" "${3:-example.com}" "${4:-/ws/v1/demo}" "${5:-}" "${6:-}" "${7:-443}"
         exit 0
         ;;
       -h|--help)
@@ -1022,6 +1214,14 @@ main() {
   echo -e "${NC}"
 
   # 1. 交互式问答（若未通过参数传入）
+  local port_443_holder=""
+  port_443_holder="$(port_conflict_summary 443 "caddy" || true)"
+  if [[ -n "${port_443_holder}" && -z "${mode}" ]]; then
+    warn "检测到本机 443 端口已被其他服务占用: ${port_443_holder}"
+    info "提示：若需保留现有网站，推荐选择「2) 免域名自签名模式」并改用自定义端口（如 8443 / 2053），或参考 openresty-veil.conf.example 共用现有 Nginx 443。"
+    echo ""
+  fi
+
   if [[ -z "${mode}" ]]; then
     echo "请选择部署模式："
     if [[ "${offline}" == "true" ]]; then
@@ -1037,11 +1237,19 @@ main() {
       echo "  1) 域名模式（推荐：Caddy 自动签发免费 Let's Encrypt 正式 HTTPS 证书）"
       echo "  2) 免域名测试模式（直接使用 VPS IP + 自签名证书 + SHA-256 指纹固定）"
       local choice=""
-      prompt_read choice "请输入选项 [1/2，默认 1]: "
-      case "${choice:-1}" in
-        2) mode="nodomain" ;;
-        *) mode="domain" ;;
-      esac
+      if [[ -n "${port_443_holder}" ]]; then
+        prompt_read choice "请输入选项 [1/2，443 已被占用默认 2]: "
+        case "${choice:-2}" in
+          1) mode="domain" ;;
+          *) mode="nodomain" ;;
+        esac
+      else
+        prompt_read choice "请输入选项 [1/2，默认 1]: "
+        case "${choice:-1}" in
+          2) mode="nodomain" ;;
+          *) mode="domain" ;;
+        esac
+      fi
     fi
   fi
 
@@ -1064,6 +1272,70 @@ main() {
   if [[ -z "${node_name}" ]]; then
     prompt_read node_name "请给该节点起个名字 [默认 Veil-${address}]: "
     node_name="${node_name:-Veil-${address}}"
+  fi
+
+  # 对外 HTTPS 监听端口（支持 --port 或交互填写，不填使用默认；若端口被占用则给出明确提示）
+  if [[ -z "${listen_port}" ]]; then
+    if [[ -t 0 || -r /dev/tty ]]; then
+      local default_port="443"
+      if [[ -n "${port_443_holder}" ]]; then
+        warn "检测到 443 端口已被其他服务占用: ${port_443_holder}"
+        default_port="$(suggest_free_port)"
+      fi
+
+      while true; do
+        local port_input=""
+        if [[ "${default_port}" == "443" ]]; then
+          prompt_read port_input "请输入对外 HTTPS 监听端口 [默认 443]: "
+        else
+          prompt_read port_input "请输入对外 HTTPS 监听端口 [443 已被占用，建议默认 ${default_port}]: "
+        fi
+        port_input="$(echo "${port_input:-${default_port}}" | tr -d '[:space:]')"
+        if ! is_valid_port "${port_input}"; then
+          warn "端口无效: ${port_input}（请输入 1-65535 之间的整数）"
+          continue
+        fi
+        local chosen_holder=""
+        chosen_holder="$(port_conflict_summary "${port_input}" "caddy" || true)"
+        if [[ -n "${chosen_holder}" ]]; then
+          warn "端口 ${port_input} 已被其他进程占用: ${chosen_holder}"
+          warn "请换一个空闲端口，或按 Ctrl+C 退出先停止占用进程 / 改用现有 Nginx 反代。"
+          continue
+        fi
+        listen_port="${port_input}"
+        break
+      done
+    else
+      listen_port="443"
+    fi
+  else
+    is_valid_port "${listen_port}" || die "无效的 --port 参数: ${listen_port}（必须是 1-65535 的整数）"
+  fi
+
+  # 启动前端口与模式冲突预检
+  local listen_holder=""
+  listen_holder="$(port_conflict_summary "${listen_port}" "caddy" || true)"
+  if [[ -n "${listen_holder}" ]]; then
+    die "端口 ${listen_port} 已被其他进程占用: ${listen_holder}。请改用 --port <空闲端口> 重新运行，或停止冲突服务 / 参考 openresty-veil.conf.example 接入现有 Nginx。"
+  fi
+
+  local need_port_80="false"
+  if [[ "${mode}" == "domain" && -z "${custom_cert}" ]]; then
+    if [[ "${listen_port}" != "443" ]]; then
+      die "域名模式自动签发 Let's Encrypt 证书必须使用 443 端口（当前指定端口为 ${listen_port}）。如需使用非 443 端口，请配合 --cert / --key 提供已有证书，或改用 --mode nodomain 免域名自签名模式。"
+    fi
+    need_port_80="true"
+    local port_80_holder=""
+    port_80_holder="$(port_conflict_summary 80 "caddy" || true)"
+    if [[ -n "${port_80_holder}" ]]; then
+      die "域名模式自动 HTTPS 需要 80 端口，但当前 80 端口已被占用: ${port_80_holder}。请停止冲突服务、提供 --cert / --key，或改用 --mode nodomain + 自定义端口。"
+    fi
+  fi
+
+  # 自动为 veil-server 选择与对外端口不冲突的本地回环反代端口
+  select_internal_veil_listen "${listen_port}"
+  if [[ "${VEIL_LISTEN}" != "127.0.0.1:8443" ]]; then
+    info "对外端口为 ${listen_port}，自动将 veil-server 本地回环反代端口调整为 ${VEIL_LISTEN} 以避免端口冲突"
   fi
 
   if [[ "${cn_mode}" == "true" ]]; then
@@ -1100,18 +1372,18 @@ main() {
       -c "${VEIL_CFG}" \
       --listen "${VEIL_LISTEN}" \
       --address "${address}" \
-      --port 443 \
+      --port "${listen_port}" \
       --name "${node_name}" \
       --dns "${dns_upstream}" \
       --quiet >/dev/null
   elif [[ "${mode}" == "nodomain" ]]; then
     # 生成供 Caddy 使用的自签名证书并把 SHA-256 指纹写入 server.json
-    # --tls-external 表示由 Caddy 终止 TLS，veil-server 在 127.0.0.1:8443 仅接收反代流量
+    # --tls-external 表示由 Caddy 终止 TLS，veil-server 在本地回环仅接收反代流量
     "${VEIL_BIN}" init \
       -c "${VEIL_CFG}" \
       --listen "${VEIL_LISTEN}" \
       --address "${address}" \
-      --port 443 \
+      --port "${listen_port}" \
       --name "${node_name}" \
       --dns "${dns_upstream}" \
       --self-signed \
@@ -1132,7 +1404,7 @@ main() {
       -c "${VEIL_CFG}" \
       --listen "${VEIL_LISTEN}" \
       --address "${address}" \
-      --port 443 \
+      --port "${listen_port}" \
       --name "${node_name}" \
       --dns "${dns_upstream}" \
       --quiet >/dev/null
@@ -1143,24 +1415,34 @@ main() {
   ws_path="$(grep -E '"ws_path"' "${VEIL_CFG}" | head -n1 | sed -E 's/.*"ws_path"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
   [[ -n "${ws_path}" ]] || die "无法从 ${VEIL_CFG} 读取 ws_path"
 
-  # 4. 生成 Caddyfile 并重启 Caddy
-  info "正在生成 Caddy 配置 (${CADDYFILE})..."
+  # 4. 生成 Caddyfile 并启动服务
+  info "正在生成 Caddy 配置 (${CADDYFILE}，对外端口 :${listen_port})..."
   if [[ -f "${CADDYFILE}" ]]; then
     cp -f "${CADDYFILE}" "${CADDYFILE}.bak.$(date +%s)"
   fi
-  render_caddyfile "${mode}" "${address}" "${ws_path}" "${caddy_cert}" "${caddy_key}" > "${CADDYFILE}"
+  render_caddyfile "${mode}" "${address}" "${ws_path}" "${caddy_cert}" "${caddy_key}" "${listen_port}" > "${CADDYFILE}"
 
   # 5. 注册 systemd 与防火墙
   configure_systemd
-  configure_firewall
+  configure_firewall "${listen_port}" "${need_port_80}"
   install_ctl_helper
 
   info "正在校验并启动 Caddy..."
-  caddy validate --config "${CADDYFILE}" >/dev/null 2>&1 || warn "Caddy 配置校验提示，请查看 systemctl status caddy"
+  if ! caddy validate --config "${CADDYFILE}" >/dev/null 2>&1; then
+    err "Caddy 配置校验失败 (${CADDYFILE})："
+    caddy validate --config "${CADDYFILE}" >&2 || true
+    die "部署失败：Caddyfile 校验未通过，已中止输出导入链接与二维码。"
+  fi
   if has_systemd; then
-    systemctl enable --now caddy.service
-    systemctl reload-or-restart caddy.service
-    ok "Caddy 已运行，443 伪装站与隐藏 WSS 转发已就绪"
+    systemctl enable caddy.service >/dev/null 2>&1 || true
+    systemctl reset-failed caddy.service >/dev/null 2>&1 || true
+    if ! systemctl restart caddy.service; then
+      err "caddy.service 启动失败！最近日志如下："
+      journalctl -u caddy.service -n 25 --no-pager >&2 || true
+      die "部署失败：Caddy 未能成功监听端口 ${listen_port}，已中止输出导入链接与二维码。"
+    fi
+    verify_services_healthy "${listen_port}"
+    ok "Caddy 已运行，:${listen_port} 伪装站与隐藏转发已就绪"
   else
     warn "当前环境未运行 systemd，跳过 systemctl 启动 Caddy"
   fi
