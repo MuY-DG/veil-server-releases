@@ -21,6 +21,8 @@ services:
     image: ghcr.io/muy-dg/veil-server:latest
     container_name: veil-server
     restart: unless-stopped
+    sysctls:
+      net.ipv4.ping_group_range: "0 65534"
     environment:
       VEIL_MODE: "${VEIL_MODE:-domain}"
       VEIL_DOMAIN: "${VEIL_DOMAIN:-}"

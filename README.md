@@ -18,11 +18,11 @@ bash -c "$(curl -fsSL https://edgeone.gh-proxy.org/https://raw.githubusercontent
 
 ## 2. Pure Offline VPS Install (Air-Gapped)
 
-Download `veil-server-offline-v1.0.1-linux-<arch>.tar.gz` from [Releases](https://github.com/MuY-DG/veil-server-releases/releases), upload to your VPS, and run:
+Download `veil-server-offline-v1.1.0-linux-<arch>.tar.gz` from [Releases](https://github.com/MuY-DG/veil-server-releases/releases), upload to your VPS, and run:
 
 ```bash
-tar -xzf veil-server-offline-v1.0.1-linux-amd64.tar.gz
-cd veil-server-offline-v1.0.1-linux-amd64
+tar -xzf veil-server-offline-v1.1.0-linux-amd64.tar.gz
+cd veil-server-offline-v1.1.0-linux-amd64
 sudo bash install-server.sh --offline --mode nodomain --address <VPS_IP> --name "Offline-1"
 ```
 

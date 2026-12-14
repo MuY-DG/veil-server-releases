@@ -9,7 +9,7 @@
 # 功能：
 #   - 中文交互问答：域名模式（Caddy 自动 Let's Encrypt HTTPS）、免域名测试模式（自签名 + SHA-256 指纹固定）、自定义证书模式
 #   - 支持自定义对外 HTTPS 端口（--port 或交互输入，默认 443），自动检测端口冲突并校验启动健康状态
-#   - 自动开启 Linux BBR + fq 拥塞控制加速
+#   - 自动开启 Linux BBR + fq 拥塞控制加速，并为 veil 服务组按需配置 ICMP 回显权限（ping_group_range）
 #   - 自动安装配置 Caddy + 静态伪装站（防主动探测，非法访问返回 404）
 #   - 自动生成高强度 32 字节 PSK 与随机隐藏 WSS 路径
 #   - 自动注册 systemd 守护进程并配置防火墙仅开放 SSH / 80 / 443
@@ -35,6 +35,7 @@ VEIL_CTL="/usr/local/bin/veil-ctl"
 VEIL_ETC="/etc/veil"
 VEIL_CFG="${VEIL_ETC}/server.json"
 VEIL_DECOY_DIR="/var/www/veil-decoy"
+VEIL_PING_SYSCTL="/etc/sysctl.d/99-veil-ping.conf"
 VEIL_LISTEN="127.0.0.1:8443"
 CADDYFILE="/etc/caddy/Caddyfile"
 
@@ -836,6 +837,96 @@ EOF
   fi
 }
 
+# 计算包含 veil 服务组 GID 的最小 net.ipv4.ping_group_range：
+# - 若当前范围已覆盖 veil_gid，返回状态 1（无需修改，避免收窄发行版默认范围）
+# - 若当前范围有效但未覆盖 veil_gid，按最小区间扩展以保留已有授权组
+# - 若当前为禁用状态（min > max，如 Ubuntu 默认 1 0）或无法读取，仅授权 veil_gid 单个组
+compute_ping_group_range() {
+  local veil_gid="$1"
+  local cur_min="${2:-}"
+  local cur_max="${3:-}"
+
+  if [[ "${cur_min}" =~ ^[0-9]+$ && "${cur_max}" =~ ^[0-9]+$ ]] && (( cur_min <= cur_max )); then
+    if (( veil_gid >= cur_min && veil_gid <= cur_max )); then
+      return 1
+    fi
+    local new_min="${cur_min}"
+    local new_max="${cur_max}"
+    if (( veil_gid < new_min )); then
+      new_min="${veil_gid}"
+    fi
+    if (( veil_gid > new_max )); then
+      new_max="${veil_gid}"
+    fi
+    echo "${new_min} ${new_max}"
+    return 0
+  fi
+
+  echo "${veil_gid} ${veil_gid}"
+  return 0
+}
+
+read_ping_group_range() {
+  if command -v sysctl >/dev/null 2>&1; then
+    sysctl -n net.ipv4.ping_group_range 2>/dev/null || true
+  elif [[ -r /proc/sys/net/ipv4/ping_group_range ]]; then
+    cat /proc/sys/net/ipv4/ping_group_range 2>/dev/null || true
+  fi
+}
+
+configure_icmp_ping_range() {
+  local veil_gid=""
+  if command -v getent >/dev/null 2>&1; then
+    veil_gid="$(getent group veil 2>/dev/null | cut -d: -f3 || true)"
+  fi
+  if [[ ! "${veil_gid}" =~ ^[0-9]+$ ]]; then
+    veil_gid="$(id -g veil 2>/dev/null || true)"
+  fi
+  if [[ ! "${veil_gid}" =~ ^[0-9]+$ ]]; then
+    warn "未能获取 veil 用户组 GID，跳过 ICMP 回显权限配置"
+    return 0
+  fi
+
+  local cur_range="" cur_min="" cur_max="" target_range=""
+  cur_range="$(read_ping_group_range)"
+  read -r cur_min cur_max <<< "${cur_range}" || true
+
+  if ! target_range="$(compute_ping_group_range "${veil_gid}" "${cur_min}" "${cur_max}")"; then
+    ok "ICMP 回显权限已就绪 (veil gid=${veil_gid} 已在 net.ipv4.ping_group_range=${cur_min} ${cur_max} 范围内)"
+    return 0
+  fi
+
+  info "正在为 veil 用户组 (gid=${veil_gid}) 配置非特权 ICMP 回显权限..."
+  mkdir -p /etc/sysctl.d
+  cat > "${VEIL_PING_SYSCTL}" <<EOF
+# Allow unprivileged ICMP/ICMPv6 datagram echo sockets for veil-server (group: veil)
+net.ipv4.ping_group_range = ${target_range}
+EOF
+  chmod 0644 "${VEIL_PING_SYSCTL}"
+
+  local applied="false"
+  if command -v sysctl >/dev/null 2>&1; then
+    if sysctl -p "${VEIL_PING_SYSCTL}" >/dev/null 2>&1 \
+      || sysctl -w "net.ipv4.ping_group_range=${target_range}" >/dev/null 2>&1; then
+      applied="true"
+    fi
+  elif [[ -w /proc/sys/net/ipv4/ping_group_range ]]; then
+    if printf '%s\n' "${target_range}" > /proc/sys/net/ipv4/ping_group_range 2>/dev/null; then
+      applied="true"
+    fi
+  fi
+
+  local live_range="" live_min="" live_max=""
+  live_range="$(read_ping_group_range)"
+  read -r live_min live_max <<< "${live_range}" || true
+  if [[ "${applied}" == "true" && "${live_min}" =~ ^[0-9]+$ && "${live_max}" =~ ^[0-9]+$ ]] \
+    && (( live_min <= live_max && veil_gid >= live_min && veil_gid <= live_max )); then
+    ok "ICMP 回显权限已生效 (veil gid=${veil_gid}, net.ipv4.ping_group_range=${live_min} ${live_max})"
+  else
+    warn "当前容器/内核环境限制了 sysctl 写入，跳过 net.ipv4.ping_group_range 应用（客户端 ping 回显可能受限）"
+  fi
+}
+
 configure_systemd() {
   info "正在注册 systemd 系统服务 (veil-server.service)..."
   if ! id -u veil >/dev/null 2>&1; then
@@ -844,6 +935,7 @@ configure_systemd() {
   chown -R veil:veil "${VEIL_ETC}"
   chmod 0700 "${VEIL_ETC}"
   chmod 0600 "${VEIL_CFG}"
+  configure_icmp_ping_range
 
   mkdir -p /etc/systemd/system
   cat > /etc/systemd/system/veil-server.service <<EOF
@@ -1058,7 +1150,7 @@ case "${cmd}" in
     systemctl disable --now veil-server.service >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/veil-server.service
     systemctl daemon-reload
-    rm -rf /etc/veil /var/www/veil-decoy /etc/caddy/veil-cert.pem /etc/caddy/veil-key.pem /etc/sysctl.d/99-veil-bbr.conf
+    rm -rf /etc/veil /var/www/veil-decoy /etc/caddy/veil-cert.pem /etc/caddy/veil-key.pem /etc/sysctl.d/99-veil-bbr.conf /etc/sysctl.d/99-veil-ping.conf
     rm -f "${VEIL_BIN}" /usr/local/bin/veil-ctl
     echo "Veil 已卸载完成（Caddy 保留以免影响其他站点，如需卸载请执行 apt remove caddy）。"
     ;;
